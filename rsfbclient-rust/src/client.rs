@@ -1872,6 +1872,34 @@ impl FirebirdWireConnection {
             }
         }
 
+        // Every handle that opened is closed below, whatever happened while
+        // reading: an early return here would leave them open on the server
+        // until the transaction ends.
+        let refs = self.preview_read(blobs, &handles, bytes, &mut first_err);
+
+        for handle in handles.iter().flatten() {
+            if let Err(e) = self.close_blob_lazy(*handle) {
+                first_err.get_or_insert(e);
+            }
+        }
+
+        let refs = refs?;
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(refs),
+        }
+    }
+
+    /// The info + segment round trip of [`Self::preview_blobs`] for the
+    /// handles that opened. Response errors go to `first_err` (every
+    /// response is still read); only a failed write returns early.
+    fn preview_read(
+        &mut self,
+        blobs: &[(u64, bool)],
+        handles: &[Option<BlobHandle>],
+        bytes: u32,
+        first_err: &mut Option<FbError>,
+    ) -> Result<Vec<BlobRef>, FbError> {
         // A get_segment buffer of B carries at most B - 2 bytes of data.
         let want = bytes.min(BLOB_SEGMENT_BUFFER - 2);
         let mut req = BytesMut::with_capacity(48 * blobs.len());
@@ -1881,11 +1909,13 @@ impl FirebirdWireConnection {
                 req.put(get_segment(handle.0, want + 2));
             }
         }
-        self.socket.write_all(&req)?;
-        self.socket.flush()?;
+        if !req.is_empty() {
+            self.socket.write_all(&req)?;
+            self.socket.flush()?;
+        }
 
         let mut refs = Vec::with_capacity(blobs.len());
-        for (&(id, text), handle) in blobs.iter().zip(&handles) {
+        for (&(id, text), handle) in blobs.iter().zip(handles) {
             if handle.is_none() {
                 refs.push(BlobRef::reference(id, text));
                 continue;
@@ -1932,15 +1962,7 @@ impl FirebirdWireConnection {
                 &self.charset,
             ));
         }
-
-        for handle in handles.iter().flatten() {
-            self.close_blob_lazy(*handle)?;
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(refs),
-        }
+        Ok(refs)
     }
 
     /// Streaming fetch that decodes each row straight into a reusable
@@ -3469,6 +3491,43 @@ mod pipeline_tests {
         assert_eq!(s.infos, 4);
         assert_eq!(s.segments, 4, "one bounded read per blob, whatever its size");
         assert_eq!(s.closes, 4);
+    }
+
+    /// Preview with one id the server refuses: the fetch fails with it, but
+    /// the handles that did open are closed and the stream stays in sync.
+    #[test]
+    fn a_preview_error_closes_the_open_handles() {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let mut blobs = HashMap::new();
+        blobs.insert(1, "first".as_bytes().to_vec());
+        blobs.insert(3, big(1000, 1));
+        let server = FakeServer {
+            blobs,
+            batches: vec![Batch {
+                rows: vec![
+                    vec![Cell::Blob(Some(1))],
+                    vec![Cell::Blob(Some(99))], // invalid BLOB ID on open
+                    vec![Cell::Blob(Some(3))],
+                ],
+                status: 100,
+            }],
+            inline_size: 0,
+            seg_max: 65535,
+            stats: stats.clone(),
+        };
+        let mut conn = connect_to(server, ProtocolVersion::V13);
+        conn.blob_fetch = BlobFetch::Preview { bytes: 4 };
+        let mut st = stmt(&[("SRC", 1)]);
+        let mut tr = TrHandle(1);
+
+        let err = conn.fetch(&mut tr, &mut st).unwrap_err().to_string();
+        assert!(err.contains("invalid BLOB ID"), "{err}");
+        conn.transaction_operation(&mut tr, TrOp::Commit).unwrap();
+
+        let s = stats.lock().unwrap();
+        assert_eq!(s.opens, 3);
+        assert_eq!(s.closes, 2, "both handles that opened are closed");
+        assert_eq!(s.commits, 1);
     }
 
     /// Reference: no blob I/O at all, except what the server inlined, which

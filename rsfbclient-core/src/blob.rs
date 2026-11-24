@@ -73,8 +73,13 @@ impl BlobRef {
 
     /// A reference with a preview: `data` is what was read from the start
     /// of the BLOB (already at most the preview size), `eof` whether the
-    /// read reached the end. Complete when it did, or when `data` is as long
-    /// as `total_len`.
+    /// read reached the end.
+    ///
+    /// A known `total_len` decides completeness: `data` is the whole value
+    /// exactly when it is that long. A read that fills its buffer to the
+    /// last byte does not see the end (the server says EOF on the *next*
+    /// request), so `eof` alone would call such a preview cut. `eof` only
+    /// decides when the length is unknown.
     pub fn with_preview(
         id: u64,
         text: bool,
@@ -83,7 +88,10 @@ impl BlobRef {
         eof: bool,
         charset: &Charset,
     ) -> Self {
-        let complete = eof || total_len == Some(data.len() as u64);
+        let complete = match total_len {
+            Some(total) => total == data.len() as u64,
+            None => eof,
+        };
         let total_len = if complete && total_len.is_none() {
             Some(data.len() as u64)
         } else {
@@ -289,6 +297,19 @@ mod tests {
         let r = BlobRef::with_preview(1, true, Some(10), b"abc".to_vec(), false, &UTF_8);
         assert!(!r.complete);
         assert_eq!(r.preview_text.as_deref(), Some("abc"));
+
+        // A preview that filled its buffer exactly: no EOF seen, but the
+        // length says it is all there, and the text is decoded as complete
+        // (a trailing multi-byte char is not trimmed).
+        let data = "abcé".as_bytes().to_vec();
+        let r = BlobRef::with_preview(1, true, Some(5), data, false, &UTF_8);
+        assert!(r.complete);
+        assert_eq!(r.preview_text.as_deref(), Some("abcé"));
+
+        // EOF reported, but the known length is longer: not complete.
+        let r = BlobRef::with_preview(1, false, Some(9), vec![1, 2], true, &UTF_8);
+        assert!(!r.complete);
+        assert_eq!(r.total_len, Some(9));
     }
 
     #[test]

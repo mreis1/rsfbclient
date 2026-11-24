@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::{
     error::{err_column_null, err_type_conv},
-    FbError, SqlType,
+    BlobRef, FbError, SqlType,
 };
 
 pub use SqlType::*;
@@ -81,6 +81,16 @@ impl ColumnToVal<String> for Column {
 
             Boolean(bo) => Ok(bo.to_string()),
 
+            BlobRef(r) => {
+                let r = complete_blob_ref(r, "String")?;
+                if !r.text {
+                    return Err("This is a binary column. You cannot use string to access".into());
+                }
+                r.preview_text.ok_or_else(|| {
+                    FbError::from("This text BLOB is not valid in the connection charset")
+                })
+            }
+
             Null => Err(err_column_null("String")),
         }
     }
@@ -147,6 +157,8 @@ impl ColumnToVal<Vec<u8>> for Column {
         match self.value {
             Binary(b) => Ok(b),
 
+            BlobRef(r) if !r.text => Ok(complete_blob_ref(r, "Vec<u8>")?.preview),
+
             Null => Err(err_column_null("Vec<u8>")),
 
             col => err_type_conv(col, "Vec<u8>"),
@@ -162,6 +174,37 @@ impl ColumnToVal<bool> for Column {
             Null => Err(err_column_null("bool")),
 
             col => err_type_conv(col, "bool"),
+        }
+    }
+}
+
+/// A [`BlobRef`] cell whose preview holds the whole value converts like the
+/// `Text` / `Binary` it stands for; an incomplete one is an error.
+fn complete_blob_ref(r: BlobRef, to: &str) -> Result<BlobRef, FbError> {
+    if r.complete {
+        return Ok(r);
+    }
+    Err(FbError::Other(format!(
+        "Can't convert a partially fetched BLOB to {}: {} of {} bytes were read \
+         (BlobFetch::Preview / Reference). Read it with blob_open, or query with BlobFetch::Full",
+        to,
+        r.preview.len(),
+        r.total_len
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "an unknown number of".to_string()),
+    )))
+}
+
+/// The cell as a [`BlobRef`]: a lazily fetched BLOB as is. A BLOB fetched
+/// whole (`BlobFetch::Full`) is not a reference and does not convert.
+impl ColumnToVal<BlobRef> for Column {
+    fn to_val(self) -> Result<BlobRef, FbError> {
+        match self.value {
+            BlobRef(r) => Ok(r),
+
+            Null => Err(err_column_null("BlobRef")),
+
+            col => err_type_conv(col, "BlobRef"),
         }
     }
 }
@@ -249,3 +292,53 @@ macro_rules! impls_from_row {
 }
 
 impls_from_row!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(v: SqlType) -> Column {
+        Column::new("C", crate::ibase::SQL_BLOB, v)
+    }
+
+    fn blob(text: bool, preview: &[u8], complete: bool) -> SqlType {
+        BlobRef(crate::BlobRef {
+            id: 1,
+            text,
+            total_len: Some(if complete { preview.len() as u64 } else { 1000 }),
+            preview: preview.to_vec(),
+            preview_text: text.then(|| String::from_utf8_lossy(preview).into_owned()),
+            complete,
+        })
+    }
+
+    #[test]
+    fn a_complete_blob_ref_converts_like_text_or_binary() {
+        let s: String = col(blob(true, b"abc", true)).to_val().unwrap();
+        assert_eq!(s, "abc");
+        let b: Vec<u8> = col(blob(false, &[1, 2], true)).to_val().unwrap();
+        assert_eq!(b, vec![1, 2]);
+
+        // same type rules as Text / Binary
+        assert!(ColumnToVal::<String>::to_val(col(blob(false, &[1], true))).is_err());
+        assert!(ColumnToVal::<Vec<u8>>::to_val(col(blob(true, b"a", true))).is_err());
+    }
+
+    #[test]
+    fn an_incomplete_blob_ref_is_a_clear_error() {
+        let e = ColumnToVal::<String>::to_val(col(blob(true, b"abc", false))).unwrap_err();
+        assert!(e.to_string().contains("3 of 1000 bytes"), "{}", e);
+        assert!(ColumnToVal::<Vec<u8>>::to_val(col(blob(false, b"abc", false))).is_err());
+    }
+
+    #[test]
+    fn blob_ref_conversion() {
+        let r: crate::BlobRef = col(blob(true, b"x", false)).to_val().unwrap();
+        assert_eq!(r.id, 1);
+        let r: Option<crate::BlobRef> = col(Null).to_val().unwrap();
+        assert!(r.is_none());
+        assert!(ColumnToVal::<crate::BlobRef>::to_val(col(Binary(vec![1]))).is_err());
+        let s: Option<String> = col(Null).to_val().unwrap();
+        assert!(s.is_none());
+    }
+}

@@ -4,8 +4,9 @@
 //! Connection functions
 //!
 use rsfbclient_core::{
-    ColumnDesc, Dialect, FbError, FirebirdClient, FirebirdClientDbEvents, FirebirdClientDbOps,
-    FromRow, IntoParams, StmtPlan, TransactionConfiguration,
+    BlobFetch, BlobReadHandle, BlobWriteHandle, ColumnDesc, Dialect, FbError, FirebirdClient,
+    FirebirdClientDbEvents, FirebirdClientDbOps, FromRow, IntoParams, StmtPlan,
+    TransactionConfiguration,
 };
 use std::{marker, mem};
 
@@ -332,6 +333,94 @@ impl<C: FirebirdClient> Connection<C> {
     /// `FirebirdClientDbOps::set_io_timeout`). False when the client can't.
     pub fn set_io_timeout(&mut self, timeout: Option<std::time::Duration>) -> Result<bool, FbError> {
         self.cli.set_io_timeout(timeout)
+    }
+}
+
+/// Lazy BLOBs and BLOB streaming.
+///
+/// Cells fetched with [`BlobFetch::Preview`] or [`BlobFetch::Reference`]
+/// come back as [`SqlType::BlobRef`](rsfbclient_core::SqlType::BlobRef);
+/// their content is read with [`Connection::blob_open`] /
+/// [`Connection::blob_read`] / [`Connection::blob_close`].
+///
+/// # Handles and transactions
+///
+/// A BLOB id is only valid in the transaction that read it (or one that
+/// can see the same row), and a handle dies with the transaction it was
+/// opened or created in. `Connection::blob_open` and
+/// `Connection::blob_create` use the default transaction: run them
+/// between [`Connection::begin_transaction`] and `commit` / `rollback`.
+/// Without one, an implicit transaction is started, which the next
+/// auto-committing `query` / `execute` ends, invalidating the handle.
+/// [`Transaction::blob_open`] and friends use that transaction instead.
+///
+/// Handles are plain values that don't borrow the connection, so other
+/// statements can run while one is open. Always end them (`blob_close`,
+/// `blob_finish` or `blob_cancel`): a dropped handle stays open on the
+/// server until its transaction ends. A handle must only be used with the
+/// connection that opened it.
+///
+/// With the pure Rust client, BLOB calls are safe between two `fetch`es of
+/// an open cursor: each fetch reads its whole batch off the wire first.
+impl<C: FirebirdClient> Connection<C> {
+    /// How the next fetches read BLOB columns. Stays until changed; the
+    /// default is [`BlobFetch::Full`] (whole content as `Text` / `Binary`).
+    /// Errors for a client that does not support lazy BLOBs.
+    pub fn set_blob_fetch(&mut self, mode: BlobFetch) -> Result<(), FbError> {
+        self.cli.set_blob_fetch(mode)
+    }
+
+    /// The current [`BlobFetch`] mode
+    pub fn blob_fetch(&self) -> BlobFetch {
+        self.cli.blob_fetch()
+    }
+
+    /// Opens the BLOB `id` (a [`BlobRef::id`](rsfbclient_core::BlobRef))
+    /// for reading, in the default transaction (see the notes above), and
+    /// reads its total length into the handle.
+    pub fn blob_open(&mut self, id: u64) -> Result<BlobReadHandle, FbError> {
+        self.use_transaction(self.def_confs_tr, |tr| tr.blob_open(id))
+    }
+
+    /// Reads up to `max` bytes from where the last read stopped. Returns the
+    /// bytes and whether the end was reached; after the end, every read
+    /// returns `(vec![], true)`. May return fewer than `max` bytes only at
+    /// the end.
+    pub fn blob_read(
+        &mut self,
+        handle: &mut BlobReadHandle,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        self.cli.blob_read(handle, max)
+    }
+
+    /// Closes a BLOB opened with [`Connection::blob_open`]
+    pub fn blob_close(&mut self, handle: BlobReadHandle) -> Result<(), FbError> {
+        self.cli.blob_close(handle)
+    }
+
+    /// Creates a BLOB for writing, in the default transaction (see the notes
+    /// above). Fill it with [`Connection::blob_write`], then
+    /// [`Connection::blob_finish`] and bind the id as a
+    /// [`BlobRef`](rsfbclient_core::BlobRef) parameter in the same
+    /// transaction.
+    pub fn blob_create(&mut self) -> Result<BlobWriteHandle, FbError> {
+        self.use_transaction(self.def_confs_tr, |tr| tr.blob_create())
+    }
+
+    /// Appends `data` to a BLOB being created
+    pub fn blob_write(&mut self, handle: &BlobWriteHandle, data: &[u8]) -> Result<(), FbError> {
+        self.cli.blob_write(handle, data)
+    }
+
+    /// Closes a BLOB being created, keeping it. Returns its id.
+    pub fn blob_finish(&mut self, handle: BlobWriteHandle) -> Result<u64, FbError> {
+        self.cli.blob_finish(handle)
+    }
+
+    /// Drops a BLOB being created
+    pub fn blob_cancel(&mut self, handle: BlobWriteHandle) -> Result<(), FbError> {
+        self.cli.blob_cancel(handle)
     }
 }
 

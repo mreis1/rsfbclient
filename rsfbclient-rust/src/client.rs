@@ -20,7 +20,10 @@ use crate::{
     wire::*,
     xsqlda::{parse_xsqlda, xsqlda_to_blr, PrepareInfo, XSqlVar, XSQLDA_DESCRIBE_VARS},
 };
-use rsfbclient_core::*;
+use rsfbclient_core::{
+    blob::{parse_blob_total_length, BLOB_INFO_TOTAL_LENGTH},
+    *,
+};
 
 type RustDbHandle = DbHandle;
 type RustTrHandle = TrHandle;
@@ -159,6 +162,9 @@ pub struct FirebirdWireConnection {
     pub(crate) auth_plugin: Option<AuthPlugin>,
     /// Key for the srp auth
     pub(crate) srp_key: [u8; 32],
+
+    /// How fetches read blob columns (see [`BlobFetch`])
+    blob_fetch: BlobFetch,
 
     /// Auxiliary connection the server pushes the event notifications on.
     /// Opened on the first wait, and reused afterwards: firebird keeps a single
@@ -436,6 +442,91 @@ impl FirebirdClientSqlOps for RustFbClient {
             .map(|conn| conn.statement_plan(stmt_handle))
             .unwrap_or_else(err_client_not_connected)
     }
+
+    fn set_blob_fetch(&mut self, mode: BlobFetch) -> Result<(), FbError> {
+        match self.conn.as_mut() {
+            Some(conn) => {
+                conn.blob_fetch = mode;
+                Ok(())
+            }
+            None => err_client_not_connected(),
+        }
+    }
+
+    fn blob_fetch(&self) -> BlobFetch {
+        self.conn
+            .as_ref()
+            .map(|conn| conn.blob_fetch)
+            .unwrap_or_default()
+    }
+
+    fn blob_open(
+        &mut self,
+        _db_handle: &mut Self::DbHandle,
+        tr_handle: &mut Self::TrHandle,
+        id: u64,
+    ) -> Result<BlobReadHandle, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.blob_open(tr_handle, id))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_read(
+        &mut self,
+        handle: &mut BlobReadHandle,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.blob_read(handle, max))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_close(&mut self, handle: BlobReadHandle) -> Result<(), FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.close_blob(BlobHandle(handle.raw)))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_create(
+        &mut self,
+        _db_handle: &mut Self::DbHandle,
+        tr_handle: &mut Self::TrHandle,
+    ) -> Result<BlobWriteHandle, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| {
+                let (handle, id) = conn.create_blob(tr_handle)?;
+                Ok(BlobWriteHandle {
+                    raw: handle.0,
+                    id: id.0,
+                })
+            })
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_write(&mut self, handle: &BlobWriteHandle, data: &[u8]) -> Result<(), FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.blob_write(BlobHandle(handle.raw), data))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_finish(&mut self, handle: BlobWriteHandle) -> Result<u64, FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.close_blob(BlobHandle(handle.raw)).map(|_| handle.id))
+            .unwrap_or_else(err_client_not_connected)
+    }
+
+    fn blob_cancel(&mut self, handle: BlobWriteHandle) -> Result<(), FbError> {
+        self.conn
+            .as_mut()
+            .map(|conn| conn.cancel_blob(BlobHandle(handle.raw)))
+            .unwrap_or_else(err_client_not_connected)
+    }
 }
 
 impl FirebirdClientDbEvents for RustFbClient {
@@ -701,6 +792,7 @@ impl FirebirdWireConnection {
             },
             srp_key,
             event_channel: None,
+            blob_fetch: BlobFetch::Full,
             next_event_id: 1,
         })
     }
@@ -1313,6 +1405,7 @@ impl FirebirdWireConnection {
         let version = self.version;
         let charset = self.charset.clone();
         let xsqlda = &stmt_handle.xsqlda;
+        let inline_raw = self.blob_fetch != BlobFetch::Full;
 
         let parsed_cols = read_with(
             &mut self.socket,
@@ -1336,7 +1429,8 @@ impl FirebirdWireConnection {
                     return err_conn_rejected(op_code);
                 }
 
-                let parsed_cols = parse_sql_response(resp, xsqlda, version, &charset, &inline)?;
+                let parsed_cols =
+                    parse_sql_response_with(resp, xsqlda, version, &charset, &inline, inline_raw)?;
 
                 // The sql response is followed by its own op_response, framed with
                 // its own op_code just like every other response on the wire.
@@ -1464,6 +1558,7 @@ impl FirebirdWireConnection {
         let version = self.version;
         let charset = self.charset.clone();
         let xsqlda = &stmt_handle.xsqlda;
+        let inline_raw = self.blob_fetch != BlobFetch::Full;
 
         // Read the whole batch before touching any blob. Resolving a blob costs
         // its own round-trips, and starting one while later rows of this batch
@@ -1479,7 +1574,9 @@ impl FirebirdWireConnection {
                 &mut self.pending,
                 &mut self.lazy_count,
                 |resp, lazy_count| {
-                    parse_one_fetch_response(resp, lazy_count, xsqlda, version, &charset)
+                    parse_one_fetch_response(
+                        resp, lazy_count, xsqlda, version, &charset, inline_raw,
+                    )
                 },
             )?;
 
@@ -1552,6 +1649,7 @@ impl FirebirdWireConnection {
             id: BlobId,
         }
 
+        let mode = self.blob_fetch;
         let mut pending: Vec<Pending> = Vec::new();
         let mut out: Vec<Vec<Column>> = Vec::with_capacity(rows.len());
 
@@ -1560,6 +1658,41 @@ impl FirebirdWireConnection {
             for (col, pc) in parsed.into_iter().enumerate() {
                 match pc {
                     ParsedColumn::Complete(c) => cols.push(c),
+                    ParsedColumn::Inline {
+                        binary,
+                        id,
+                        data,
+                        col_name,
+                    } => {
+                        let value = if mode == BlobFetch::Full {
+                            if binary {
+                                SqlType::Binary(data.to_vec())
+                            } else {
+                                SqlType::Text(self.charset.decode(&data[..])?)
+                            }
+                        } else {
+                            SqlType::BlobRef(BlobRef::from_content(
+                                id.0,
+                                !binary,
+                                &data,
+                                mode,
+                                &self.charset,
+                            ))
+                        };
+                        cols.push(Column::new(col_name, ibase::SQL_BLOB, value));
+                    }
+                    // Reference: no blob I/O at all.
+                    ParsedColumn::Blob {
+                        binary,
+                        id,
+                        col_name,
+                    } if mode == BlobFetch::Reference => {
+                        cols.push(Column::new(
+                            col_name,
+                            ibase::SQL_BLOB,
+                            SqlType::BlobRef(BlobRef::reference(id.0, !binary)),
+                        ));
+                    }
                     ParsedColumn::Blob {
                         binary,
                         id,
@@ -1577,6 +1710,17 @@ impl FirebirdWireConnection {
                 }
             }
             out.push(cols);
+        }
+
+        if let BlobFetch::Preview { bytes } = mode {
+            for window in pending.chunks(BLOB_OPEN_WINDOW) {
+                let blobs: Vec<(u64, bool)> = window.iter().map(|p| (p.id.0, !p.binary)).collect();
+                let refs = self.preview_blobs(tr_handle, &blobs, bytes)?;
+                for (p, r) in window.iter().zip(refs) {
+                    out[p.row][p.col].value = SqlType::BlobRef(r);
+                }
+            }
+            return Ok(out);
         }
 
         for window in pending.chunks(BLOB_OPEN_WINDOW) {
@@ -1690,6 +1834,113 @@ impl FirebirdWireConnection {
         }
 
         Ok(out)
+    }
+
+    /// `BlobFetch::Preview` for one window of blobs: the total length and the
+    /// first `bytes` (capped at one segment buffer) of each, in two pipelined
+    /// round trips whatever the window size:
+    ///
+    /// 1. every `op_open_blob` in one write, responses read in order;
+    /// 2. per open blob, `op_info_blob` (total length) and one
+    ///    `op_get_segment` sized to the preview, all in one write;
+    /// 3. lazy `op_close_blob`, as in `resolve_blobs`.
+    ///
+    /// Every response is read even after an error, so the stream stays in
+    /// sync; the first error is returned. `blobs` holds `(id, text)`.
+    fn preview_blobs(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        blobs: &[(u64, bool)],
+        bytes: u32,
+    ) -> Result<Vec<BlobRef>, FbError> {
+        let mut req = BytesMut::with_capacity(16 * blobs.len());
+        for &(id, _) in blobs {
+            req.put(open_blob(tr_handle.0, id));
+        }
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+
+        let mut first_err: Option<FbError> = None;
+        let mut handles: Vec<Option<BlobHandle>> = Vec::with_capacity(blobs.len());
+        for _ in blobs {
+            match self.read_response() {
+                Ok(resp) => handles.push(Some(BlobHandle(resp.handle))),
+                Err(e) => {
+                    handles.push(None);
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+
+        // A get_segment buffer of B carries at most B - 2 bytes of data.
+        let want = bytes.min(BLOB_SEGMENT_BUFFER - 2);
+        let mut req = BytesMut::with_capacity(48 * blobs.len());
+        for handle in handles.iter().flatten() {
+            req.put(info_blob(handle.0, &BLOB_INFO_TOTAL_LENGTH));
+            if want > 0 {
+                req.put(get_segment(handle.0, want + 2));
+            }
+        }
+        self.socket.write_all(&req)?;
+        self.socket.flush()?;
+
+        let mut refs = Vec::with_capacity(blobs.len());
+        for (&(id, text), handle) in blobs.iter().zip(&handles) {
+            if handle.is_none() {
+                refs.push(BlobRef::reference(id, text));
+                continue;
+            }
+            let total_len = match self.read_response() {
+                Ok(resp) => match parse_blob_total_length(&resp.data) {
+                    Ok(len) => Some(len),
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                        None
+                    }
+                },
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    None
+                }
+            };
+            let mut data = Vec::new();
+            let mut eof = false;
+            if want > 0 {
+                match self.read_response() {
+                    Ok(resp) => {
+                        // handle == 2 (isc_segstr_eof): no more data after this.
+                        eof = resp.handle == 2;
+                        match unframe_segments(resp.data) {
+                            Ok(segment) => data.extend_from_slice(&segment),
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            data.truncate(want as usize);
+            refs.push(BlobRef::with_preview(
+                id,
+                text,
+                total_len,
+                data,
+                eof,
+                &self.charset,
+            ));
+        }
+
+        for handle in handles.iter().flatten() {
+            self.close_blob_lazy(*handle)?;
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(refs),
+        }
     }
 
     /// Streaming fetch that decodes each row straight into a reusable
@@ -1831,7 +2082,8 @@ impl FirebirdWireConnection {
         Ok(BlobHandle(resp.handle))
     }
 
-    /// Get a blob segment, returns the bytes and true if there is more data.
+    /// Get a blob segment, returns the bytes and true when the end of the
+    /// blob was reached.
     /// Requests the protocol-maximum 64 KiB per round trip.
     ///
     /// Single-blob reference path; batches go through `resolve_blobs`.
@@ -1845,6 +2097,151 @@ impl FirebirdWireConnection {
         let blob_data = unframe_segments(resp.data)?;
 
         Ok((blob_data, resp.handle == 2))
+    }
+
+    /// Opens the blob `id` for streaming and asks its total length (two
+    /// round trips: the info request needs the handle).
+    pub fn blob_open(
+        &mut self,
+        tr_handle: &mut TrHandle,
+        id: u64,
+    ) -> Result<BlobReadHandle, FbError> {
+        let handle = self.open_blob(tr_handle, BlobId(id))?;
+
+        let total_len = self
+            .socket
+            .write_all(&info_blob(handle.0, &BLOB_INFO_TOTAL_LENGTH))
+            .and_then(|_| self.socket.flush())
+            .map_err(FbError::from)
+            .and_then(|_| self.read_response())
+            .and_then(|resp| parse_blob_total_length(&resp.data));
+
+        match total_len {
+            Ok(total_len) => Ok(BlobReadHandle {
+                raw: handle.0,
+                id,
+                total_len,
+                eof: false,
+            }),
+            Err(e) => {
+                // Best effort: the length error is the one worth reporting.
+                let _ = self.close_blob(handle);
+                Err(e)
+            }
+        }
+    }
+
+    /// Reads up to `max` bytes of a blob opened by [`Self::blob_open`]. Each
+    /// round pipelines up to `BLOB_SEGMENT_WINDOW` `op_get_segment` whose
+    /// buffers never add up to more than `max` bytes of data; rounds repeat
+    /// until `max` bytes or EOF.
+    pub fn blob_read(
+        &mut self,
+        handle: &mut BlobReadHandle,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        // A get_segment buffer of B carries at most B - 2 bytes of data.
+        const FULL: usize = (BLOB_SEGMENT_BUFFER - 2) as usize;
+        /// Rounds in a row with no data and no EOF before giving up
+        const MAX_EMPTY_ROUNDS: u32 = 16;
+
+        let mut out = Vec::new();
+        let mut empty_rounds = 0;
+
+        while out.len() < max && !handle.eof {
+            let remaining = max - out.len();
+            let buffers: Vec<u32> = if remaining >= FULL {
+                vec![BLOB_SEGMENT_BUFFER; (remaining / FULL).min(BLOB_SEGMENT_WINDOW)]
+            } else {
+                vec![remaining as u32 + 2]
+            };
+
+            let mut req = BytesMut::with_capacity(16 * buffers.len());
+            for &b in &buffers {
+                req.put(get_segment(handle.raw, b));
+            }
+            self.socket.write_all(&req)?;
+            self.socket.flush()?;
+
+            // Read every response, even after an error, to stay in sync.
+            let before = out.len();
+            let mut first_err: Option<FbError> = None;
+            for _ in &buffers {
+                match self.read_response() {
+                    Ok(resp) => {
+                        if handle.eof {
+                            // Over-read past EOF: clean empty response.
+                            continue;
+                        }
+                        // handle == 2 (isc_segstr_eof): no more data after this.
+                        handle.eof = resp.handle == 2;
+                        match unframe_segments(resp.data) {
+                            Ok(segment) => out.extend_from_slice(&segment),
+                            Err(e) => {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+
+            if out.len() == before && !handle.eof {
+                empty_rounds += 1;
+                if empty_rounds >= MAX_EMPTY_ROUNDS {
+                    return Err("blob_read: the server keeps returning no data before the end of the BLOB".into());
+                }
+            } else {
+                empty_rounds = 0;
+            }
+        }
+
+        Ok((out, handle.eof))
+    }
+
+    /// Appends `data` to a blob being created, in segments of at most
+    /// `MAX_BLOB_SEGMENT` bytes, pipelined `BLOB_PUT_WINDOW` at a time. Every
+    /// response is read (not lazily), and the first error is returned.
+    pub fn blob_write(&mut self, blob_handle: BlobHandle, data: &[u8]) -> Result<(), FbError> {
+        /// Segments sent per round trip
+        const BLOB_PUT_WINDOW: usize = 16;
+
+        let segments: Vec<&[u8]> = data.chunks(blob::MAX_BLOB_SEGMENT).collect();
+        for window in segments.chunks(BLOB_PUT_WINDOW) {
+            let mut req = BytesMut::new();
+            for segment in window {
+                req.put(put_segment(blob_handle.0, segment));
+            }
+            self.socket.write_all(&req)?;
+            self.socket.flush()?;
+
+            let mut first_err: Option<FbError> = None;
+            for _ in window {
+                if let Err(e) = self.read_response() {
+                    first_err.get_or_insert(e);
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Drops a blob being created
+    pub fn cancel_blob(&mut self, blob_handle: BlobHandle) -> Result<(), FbError> {
+        self.socket.write_all(&cancel_blob(blob_handle.0))?;
+        self.socket.flush()?;
+
+        self.read_response()?;
+
+        Ok(())
     }
 
     /// Closes a blob handle
@@ -1893,6 +2290,7 @@ impl FirebirdWireConnection {
             auth_plugin: None,
             srp_key: [0; 32],
             event_channel: None,
+            blob_fetch: BlobFetch::Full,
             next_event_id: 1,
         }
     }
@@ -2008,6 +2406,7 @@ fn parse_one_fetch_response(
     xsqlda: &[XSqlVar],
     version: ProtocolVersion,
     charset: &Charset,
+    inline_raw: bool,
 ) -> Result<FetchOne<Vec<ParsedColumn>>, FbError> {
     // Blobs the server inlined ahead of this row (protocol 19+). Fresh per
     // attempt: `read_with` re-runs the parse from the start of the buffer
@@ -2021,7 +2420,7 @@ fn parse_one_fetch_response(
     }
 
     // Delegate to the crate parser (re-reads status+messages+data).
-    match parse_fetch_response(resp, xsqlda, version, charset, &inline)? {
+    match parse_fetch_response(resp, xsqlda, version, charset, &inline, inline_raw)? {
         Some(parsed) => Ok(FetchOne::Row(parsed)),
         None => Ok(FetchOne::End),
     }
@@ -2440,7 +2839,7 @@ mod read_tests {
         b.put_u32(0); // count — must be consumed too
         let mut resp = b.freeze();
 
-        let one = parse_one_fetch_response(&mut resp, &mut 0, &[], ProtocolVersion::V13, &UTF_8)
+        let one = parse_one_fetch_response(&mut resp, &mut 0, &[], ProtocolVersion::V13, &UTF_8, false)
             .unwrap_or_else(|e| panic!("{e}"));
 
         assert!(matches!(one, FetchOne::End));
@@ -2488,6 +2887,14 @@ mod pipeline_tests {
         closes: usize,
         inlined: usize,
         commits: usize,
+        infos: usize,
+        creates: usize,
+        puts: usize,
+        cancels: usize,
+        /// Largest segment received by op_put_segment
+        max_put: usize,
+        /// Blobs created and closed (kept), by id
+        created: HashMap<u64, Vec<u8>>,
     }
 
     struct FakeServer {
@@ -2558,6 +2965,8 @@ mod pipeline_tests {
             let mut wr = stream;
             // blob handle -> (blob id, read position)
             let mut open: HashMap<u32, (u64, usize)> = HashMap::new();
+            // blob handle -> (blob id, data) for blobs being created
+            let mut writing: HashMap<u32, (u64, Vec<u8>)> = HashMap::new();
             let mut next_handle = 100u32;
             let mut batches = self.batches.drain(..).collect::<Vec<_>>().into_iter();
 
@@ -2657,16 +3066,66 @@ mod pipeline_tests {
                     wr.write_all(&op_response(state, &out)).unwrap();
                 } else if op == WireOp::CloseBlob as u32 {
                     let h = read_u32(&mut rd);
-                    assert!(
-                        open.remove(&h).is_some(),
-                        "close of unknown blob handle {h}"
-                    );
+                    if let Some((id, data)) = writing.remove(&h) {
+                        self.stats.lock().unwrap().created.insert(id, data);
+                    } else {
+                        assert!(
+                            open.remove(&h).is_some(),
+                            "close of unknown blob handle {h}"
+                        );
+                    }
                     self.stats.lock().unwrap().closes += 1;
                     wr.write_all(&op_response(0, &[])).unwrap(); // end_blob: never deferred
+                } else if op == WireOp::InfoBlob as u32 {
+                    let h = read_u32(&mut rd);
+                    let _incarnation = read_u32(&mut rd);
+                    let items = read_cstring(&mut rd);
+                    let _buffer_length = read_u32(&mut rd);
+                    assert_eq!(items, rsfbclient_core::blob::BLOB_INFO_TOTAL_LENGTH);
+                    self.stats.lock().unwrap().infos += 1;
+                    let (id, _) = open.get(&h).expect("info on unknown handle");
+                    let len = self.blobs[id].len() as u32;
+                    let mut info = vec![ibase::isc_info_blob_total_length as u8, 4, 0];
+                    info.extend_from_slice(&len.to_le_bytes());
+                    info.push(ibase::isc_info_end as u8);
+                    wr.write_all(&op_response(0, &info)).unwrap();
+                } else if op == WireOp::CreateBlob as u32 {
+                    let _tr = read_u32(&mut rd);
+                    let _id = read_u64(&mut rd);
+                    self.stats.lock().unwrap().creates += 1;
+                    let h = next_handle;
+                    next_handle += 1;
+                    let id = 0x8000 + h as u64;
+                    writing.insert(h, (id, Vec::new()));
+                    let mut b = BytesMut::new();
+                    b.put_u32(WireOp::Response as u32);
+                    b.put_u32(h);
+                    b.put_u64(id);
+                    b.put_wire_bytes(&[]);
+                    b.put_u32(ibase::isc_arg_end);
+                    wr.write_all(&b).unwrap();
+                } else if op == WireOp::PutSegment as u32 {
+                    let h = read_u32(&mut rd);
+                    let len = read_u32(&mut rd) as usize;
+                    let data = read_cstring(&mut rd);
+                    assert_eq!(len, data.len());
+                    let mut stats = self.stats.lock().unwrap();
+                    stats.puts += 1;
+                    stats.max_put = stats.max_put.max(len);
+                    drop(stats);
+                    let (_, buf) = writing.get_mut(&h).expect("put on unknown handle");
+                    buf.extend_from_slice(&data);
+                    wr.write_all(&op_response(0, &[])).unwrap();
+                } else if op == WireOp::CancelBlob as u32 {
+                    let h = read_u32(&mut rd);
+                    assert!(writing.remove(&h).is_some(), "cancel of unknown handle {h}");
+                    self.stats.lock().unwrap().cancels += 1;
+                    wr.write_all(&op_response(0, &[])).unwrap();
                 } else if op == WireOp::Commit as u32 {
                     let _tr = read_u32(&mut rd);
                     self.stats.lock().unwrap().commits += 1;
                     assert!(open.is_empty(), "commit with blobs still open: {open:?}");
+                    assert!(writing.is_empty(), "commit with blobs being created");
                     wr.write_all(&op_response(0, &[])).unwrap();
                 } else {
                     panic!("fake server: unexpected op {op}");
@@ -2706,6 +3165,7 @@ mod pipeline_tests {
             auth_plugin: None,
             srp_key: [0; 32],
             event_channel: None,
+            blob_fetch: BlobFetch::Full,
             next_event_id: 1,
         }
     }
@@ -2932,6 +3392,266 @@ mod pipeline_tests {
             "the two handles that did open, plus the second batch's"
         );
         assert_eq!(s.commits, 1);
+    }
+
+    fn blob_ref(c: &Column) -> &BlobRef {
+        match &c.value {
+            SqlType::BlobRef(r) => r,
+            other => panic!("{}: expected a BlobRef, got {other:?}", c.name),
+        }
+    }
+
+    /// Preview: per blob one open, one info and one get_segment sized to the
+    /// preview, all pipelined; a cut multi-byte character is dropped from the
+    /// text; NULL stays NULL; the stream stays in sync for the commit.
+    #[test]
+    fn preview_reads_the_length_and_first_bytes_only() {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let mut blobs = HashMap::new();
+        blobs.insert(1, "abcdé and more".as_bytes().to_vec()); // 'é' is bytes 4..6
+        blobs.insert(2, big(200_000, 3));
+        blobs.insert(3, "abc".as_bytes().to_vec()); // shorter than the preview
+        blobs.insert(4, Vec::new());
+        let server = FakeServer {
+            blobs,
+            batches: vec![Batch {
+                rows: vec![
+                    vec![Cell::Blob(Some(1)), Cell::Blob(Some(2))],
+                    vec![Cell::Blob(Some(3)), Cell::Blob(Some(4))],
+                    vec![Cell::Blob(None), Cell::Blob(None)],
+                ],
+                status: 100,
+            }],
+            inline_size: 0,
+            seg_max: 65535,
+            stats: stats.clone(),
+        };
+        let mut conn = connect_to(server, ProtocolVersion::V13);
+        conn.blob_fetch = BlobFetch::Preview { bytes: 5 };
+        let mut st = stmt(&[("SRC", 1), ("BIN", 0)]);
+
+        let rows = fetch_all(&mut conn, &mut st);
+        assert_eq!(rows.len(), 3);
+
+        let src = blob_ref(&rows[0][0]);
+        assert_eq!(src.id, 1);
+        assert!(src.text);
+        assert_eq!(src.total_len, Some(15));
+        assert_eq!(src.preview, b"abcd\xc3");
+        assert_eq!(src.preview_text.as_deref(), Some("abcd"));
+        assert!(!src.complete);
+
+        let bin = blob_ref(&rows[0][1]);
+        assert!(!bin.text);
+        assert_eq!(bin.total_len, Some(200_000));
+        assert_eq!(bin.preview, &big(200_000, 3)[..5]);
+        assert_eq!(bin.preview_text, None);
+        assert!(!bin.complete);
+
+        let short = blob_ref(&rows[1][0]);
+        assert_eq!(short.preview_text.as_deref(), Some("abc"));
+        assert!(short.complete);
+        assert_eq!(short.total_len, Some(3));
+
+        let empty = blob_ref(&rows[1][1]);
+        assert!(empty.complete);
+        assert_eq!(empty.total_len, Some(0));
+        assert!(empty.preview.is_empty());
+
+        assert!(rows[2][0].value.is_null());
+        assert!(rows[2][1].value.is_null());
+
+        conn.transaction_operation(&mut TrHandle(1), TrOp::Commit)
+            .unwrap();
+
+        let s = stats.lock().unwrap();
+        assert_eq!(s.opens, 4);
+        assert_eq!(s.infos, 4);
+        assert_eq!(s.segments, 4, "one bounded read per blob, whatever its size");
+        assert_eq!(s.closes, 4);
+    }
+
+    /// Reference: no blob I/O at all, except what the server inlined, which
+    /// still reports its length (protocol 19). Preview uses inlined data too.
+    #[test]
+    fn reference_does_no_blob_io_and_inline_blobs_keep_their_length() {
+        for mode in [BlobFetch::Reference, BlobFetch::Preview { bytes: 2 }] {
+            let stats = Arc::new(Mutex::new(Stats::default()));
+            let mut blobs = HashMap::new();
+            blobs.insert(1, "memo".as_bytes().to_vec()); // inlined
+            blobs.insert(2, big(100_000, 1)); // too big to inline
+            let server = FakeServer {
+                blobs,
+                batches: vec![Batch {
+                    rows: vec![vec![Cell::Blob(Some(1)), Cell::Blob(Some(2)), Cell::Blob(None)]],
+                    status: 100,
+                }],
+                inline_size: 65535,
+                seg_max: 65535,
+                stats: stats.clone(),
+            };
+            let mut conn = connect_to(server, ProtocolVersion::V19);
+            conn.blob_fetch = mode;
+            let mut st = stmt(&[("MEMO", 1), ("BIN", 0), ("NIL", 1)]);
+
+            let rows = fetch_all(&mut conn, &mut st);
+            let memo = blob_ref(&rows[0][0]);
+            assert_eq!(memo.id, 1);
+            assert_eq!(memo.total_len, Some(4), "{mode:?}");
+            let bin = blob_ref(&rows[0][1]);
+            assert!(rows[0][2].value.is_null());
+
+            conn.transaction_operation(&mut TrHandle(1), TrOp::Commit)
+                .unwrap();
+            let s = stats.lock().unwrap();
+            assert_eq!(s.inlined, 1);
+
+            if mode == BlobFetch::Reference {
+                assert!(memo.preview.is_empty());
+                assert_eq!(memo.preview_text.as_deref(), Some(""));
+                assert!(!memo.complete);
+                assert_eq!(*bin, BlobRef::reference(2, false));
+                assert_eq!((s.opens, s.infos, s.segments, s.closes), (0, 0, 0, 0));
+            } else {
+                assert_eq!(memo.preview_text.as_deref(), Some("me"));
+                assert!(!memo.complete);
+                assert_eq!(bin.total_len, Some(100_000));
+                assert_eq!(bin.preview, &big(100_000, 1)[..2]);
+                assert_eq!((s.opens, s.infos, s.segments, s.closes), (1, 1, 1, 1));
+            }
+        }
+    }
+
+    /// Streaming read: the length comes with the handle, reads never return
+    /// more than asked, the end is reported, and reads past it are free.
+    #[test]
+    fn blob_read_streams_in_bounded_chunks() {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let content = big(300_000, 7);
+        let mut blobs = HashMap::new();
+        blobs.insert(5, content.clone());
+        let server = FakeServer {
+            blobs,
+            batches: vec![],
+            inline_size: 0,
+            seg_max: 30_000,
+            stats: stats.clone(),
+        };
+        let mut conn = connect_to(server, ProtocolVersion::V13);
+        let mut tr = TrHandle(1);
+
+        let mut handle = conn.blob_open(&mut tr, 5).unwrap();
+        assert_eq!(handle.id, 5);
+        assert_eq!(handle.total_len, 300_000);
+
+        let mut read = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let (chunk, eof) = conn.blob_read(&mut handle, 100_000).unwrap();
+            assert!(chunk.len() <= 100_000);
+            read.extend_from_slice(&chunk);
+            chunks += 1;
+            if eof {
+                break;
+            }
+            assert!(chunks < 20, "no progress");
+        }
+        assert_eq!(read, content);
+        assert!(handle.eof);
+
+        let segments = stats.lock().unwrap().segments;
+        assert_eq!(conn.blob_read(&mut handle, 10).unwrap(), (vec![], true));
+        assert_eq!(stats.lock().unwrap().segments, segments, "no request after EOF");
+
+        // A small read asks for exactly that much.
+        let mut again = conn.blob_open(&mut tr, 5).unwrap();
+        let (head, eof) = conn.blob_read(&mut again, 7).unwrap();
+        assert_eq!(head, &content[..7]);
+        assert!(!eof);
+
+        conn.close_blob(BlobHandle(handle.raw)).unwrap();
+        conn.close_blob(BlobHandle(again.raw)).unwrap();
+        conn.transaction_operation(&mut tr, TrOp::Commit).unwrap();
+    }
+
+    /// Streaming write: segments of at most 65535 bytes, pipelined; finish
+    /// keeps the blob, cancel drops it.
+    #[test]
+    fn blob_write_uploads_in_full_segments() {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let server = FakeServer {
+            blobs: HashMap::new(),
+            batches: vec![],
+            inline_size: 0,
+            seg_max: 65535,
+            stats: stats.clone(),
+        };
+        let mut conn = connect_to(server, ProtocolVersion::V13);
+        let mut tr = TrHandle(1);
+
+        let content = big(1_200_000, 4);
+        let (handle, id) = conn.create_blob(&mut tr).unwrap();
+        conn.blob_write(handle, &content[..1000]).unwrap();
+        conn.blob_write(handle, &content[1000..]).unwrap();
+        conn.close_blob(handle).unwrap();
+
+        let (dropped, _) = conn.create_blob(&mut tr).unwrap();
+        conn.blob_write(dropped, b"nope").unwrap();
+        conn.cancel_blob(dropped).unwrap();
+
+        conn.transaction_operation(&mut tr, TrOp::Commit).unwrap();
+
+        let s = stats.lock().unwrap();
+        assert_eq!(s.created.len(), 1);
+        assert_eq!(s.created[&id.0], content);
+        assert_eq!(s.max_put, 65535);
+        assert_eq!(s.puts, 1 + 19 + 1, "1000 B, then 1 199 000 B in 19 segments, then 4 B");
+        assert_eq!(s.cancels, 1);
+    }
+
+    /// A `BlobRef` parameter binds its id as a quad, with no upload.
+    #[test]
+    fn blob_ref_param_binds_the_id_without_io() {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let server = FakeServer {
+            blobs: HashMap::new(),
+            batches: vec![],
+            inline_size: 0,
+            seg_max: 65535,
+            stats: stats.clone(),
+        };
+        let mut conn = connect_to(server, ProtocolVersion::V13);
+
+        let r = BlobRef::reference(0x0000_0081_0000_0002, true);
+        let params = blr::params_to_blr(&mut conn, &mut TrHandle(1), &[SqlType::BlobRef(r)])
+            .unwrap();
+
+        // blr: version, begin, message 0, 2 items; QUAD 0; SHORT 0 (null indicator); end, eoc
+        assert_eq!(
+            &params.blr[..],
+            &[
+                crate::consts::blr::VERSION5,
+                crate::consts::blr::BEGIN,
+                crate::consts::blr::MESSAGE,
+                0,
+                2,
+                0,
+                crate::consts::blr::QUAD,
+                0,
+                crate::consts::blr::SHORT,
+                0,
+                crate::consts::blr::END,
+                crate::consts::blr::EOC
+            ]
+        );
+        // values: null bitmap (4 bytes, not null), then the quad, high word first
+        assert_eq!(
+            &params.values[..],
+            &[0, 0, 0, 0, 0, 0, 0, 0x81, 0, 0, 0, 2]
+        );
+
+        let s = stats.lock().unwrap();
+        assert_eq!((s.creates, s.puts), (0, 0));
     }
 }
 

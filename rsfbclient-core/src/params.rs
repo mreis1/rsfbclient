@@ -27,6 +27,7 @@ impl SqlType {
             Null => (ibase::SQL_TEXT + 1, 0),
             Binary(_) => (ibase::SQL_BLOB + 1, 0),
             Boolean(_) => (ibase::SQL_BOOLEAN + 1, 0),
+            BlobRef(r) => (ibase::SQL_BLOB + 1, r.text as u32),
         }
     }
 }
@@ -39,6 +40,13 @@ pub trait IntoParam {
 impl IntoParam for Vec<u8> {
     fn into_param(self) -> SqlType {
         Binary(self)
+    }
+}
+
+/// Binds the BLOB by id, without re-uploading it.
+impl IntoParam for crate::BlobRef {
+    fn into_param(self) -> SqlType {
+        BlobRef(self)
     }
 }
 
@@ -316,5 +324,19 @@ impl NamedParams {
             }
             ParamsType::Positional(p) => Ok(p),
         }
+    }
+}
+
+#[cfg(test)]
+mod blob_ref_param_tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_ref_param_is_typed_as_a_blob() {
+        let p = crate::BlobRef::reference(5, true).into_param();
+        assert_eq!(p.sql_type_and_subtype(), (ibase::SQL_BLOB + 1, 1));
+        let p: SqlType = crate::BlobRef::reference(5, false).into();
+        assert_eq!(p.sql_type_and_subtype(), (ibase::SQL_BLOB + 1, 0));
+        assert!(!p.is_null());
     }
 }

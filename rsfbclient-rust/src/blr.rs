@@ -116,6 +116,14 @@ pub fn params_to_blr(
                 values.put_slice(if *b { &[1, 0, 0, 0] } else { &[0, 0, 0, 0] });
             }
 
+            SqlType::BlobRef(r) => {
+                // An existing BLOB: bind its id, no upload
+                blr.put_u8(consts::blr::QUAD);
+                blr.put_u8(0); // Blob type
+
+                values.put_u64(r.id);
+            }
+
             SqlType::Null => {
                 // Represent as empty text
                 blr.put_u8(consts::blr::TEXT);

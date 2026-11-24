@@ -5,8 +5,8 @@
 //!
 
 use rsfbclient_core::{
-    ColumnDesc, FbError, FirebirdClient, FromRow, IntoParams, StmtPlan, TrOp,
-    TransactionConfiguration,
+    BlobReadHandle, BlobWriteHandle, ColumnDesc, FbError, FirebirdClient, FromRow, IntoParams,
+    StmtPlan, TrOp, TransactionConfiguration,
 };
 use std::marker;
 use std::mem;
@@ -84,6 +84,53 @@ impl<'c, C: FirebirdClient> Transaction<'c, C> {
         named_params: bool,
     ) -> Result<Statement<'c, 't, C>, FbError> {
         Statement::prepare(self, sql, named_params)
+    }
+}
+
+/// BLOB streaming in this transaction. See the notes on
+/// [`Connection::blob_open`]: the handles end with the transaction.
+impl<'c, C: FirebirdClient> Transaction<'c, C> {
+    /// Opens the BLOB `id` for reading, and reads its total length
+    pub fn blob_open(&mut self, id: u64) -> Result<BlobReadHandle, FbError> {
+        self.conn
+            .cli
+            .blob_open(&mut self.conn.handle, &mut self.data.handle, id)
+    }
+
+    /// Reads up to `max` bytes, see [`Connection::blob_read`]
+    pub fn blob_read(
+        &mut self,
+        handle: &mut BlobReadHandle,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        self.conn.cli.blob_read(handle, max)
+    }
+
+    /// Closes a BLOB opened with [`Transaction::blob_open`]
+    pub fn blob_close(&mut self, handle: BlobReadHandle) -> Result<(), FbError> {
+        self.conn.cli.blob_close(handle)
+    }
+
+    /// Creates a BLOB for writing
+    pub fn blob_create(&mut self) -> Result<BlobWriteHandle, FbError> {
+        self.conn
+            .cli
+            .blob_create(&mut self.conn.handle, &mut self.data.handle)
+    }
+
+    /// Appends `data` to a BLOB being created
+    pub fn blob_write(&mut self, handle: &BlobWriteHandle, data: &[u8]) -> Result<(), FbError> {
+        self.conn.cli.blob_write(handle, data)
+    }
+
+    /// Closes a BLOB being created, keeping it. Returns its id.
+    pub fn blob_finish(&mut self, handle: BlobWriteHandle) -> Result<u64, FbError> {
+        self.conn.cli.blob_finish(handle)
+    }
+
+    /// Drops a BLOB being created
+    pub fn blob_cancel(&mut self, handle: BlobWriteHandle) -> Result<(), FbError> {
+        self.conn.cli.blob_cancel(handle)
     }
 }
 

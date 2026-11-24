@@ -195,7 +195,8 @@ pub use crate::{
     utils::{EngineVersion, SystemInfos},
 };
 pub use rsfbclient_core::{
-    Column, ColumnDesc, ColumnToVal, Dialect, FbError, FromRow, IntoParam, IntoParams, ParamsType,
+    BlobFetch, BlobReadHandle, BlobRef, BlobWriteHandle, Column, ColumnDesc, ColumnToVal, Dialect,
+    FbError, FromRow, IntoParam, IntoParams, ParamsType,
     Row, SqlType, StmtPlan,
 };
 

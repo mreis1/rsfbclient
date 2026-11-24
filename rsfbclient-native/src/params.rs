@@ -203,6 +203,12 @@ impl ParamBuffer {
             }
 
             SqlType::Boolean(bo) => (mem::size_of::<i8>(), Boolean(Box::new(bo as i8))),
+
+            // An existing BLOB: bind its id, no upload
+            SqlType::BlobRef(r) => {
+                let bytes = quad_bytes(crate::blob::id_to_quad(r.id));
+                (bytes.len(), Binary(bytes.into_boxed_slice()))
+            }
         };
 
         let mut nullind = Box::new(null);
@@ -270,9 +276,37 @@ fn binary_to_blob<T: IBase>(
         }
     }
 
-    Ok([
-        blob_id.gds_quad_high.to_ne_bytes(),
-        blob_id.gds_quad_low.to_ne_bytes(),
-    ]
-    .concat())
+    Ok(quad_bytes(blob_id))
+}
+
+/// A blob id as the bytes of a `GDS_QUAD_t` parameter buffer
+fn quad_bytes(quad: ibase::GDS_QUAD_t) -> Vec<u8> {
+    [quad.gds_quad_high.to_ne_bytes(), quad.gds_quad_low.to_ne_bytes()].concat()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use rsfbclient_core::{charset::UTF_8, BlobRef};
+
+    #[test]
+    fn blob_ref_param_is_its_quad() {
+        let id = 0x0000_0081_0000_0002_u64;
+        let quad = crate::blob::id_to_quad(id);
+        let bytes = quad_bytes(quad);
+
+        // Same layout as the struct itself, so fbclient reads the id back.
+        let mut back = ibase::GDS_QUAD_t {
+            gds_quad_high: 0,
+            gds_quad_low: 0,
+        };
+        assert_eq!(bytes.len(), mem::size_of_val(&back));
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), &mut back as *mut _ as *mut u8, bytes.len());
+        }
+        assert_eq!(crate::blob::quad_to_id(back), id);
+
+        let param = SqlType::BlobRef(BlobRef::with_preview(id, true, None, vec![], false, &UTF_8));
+        assert_eq!(param.sql_type_and_subtype(), (ibase::SQL_BLOB + 1, 1));
+    }
 }

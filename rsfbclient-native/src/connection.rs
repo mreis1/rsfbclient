@@ -23,6 +23,8 @@ pub struct NativeFbClient<T: LinkageMarker> {
     pub(crate) status: Status,
     charset: Charset,
     pub(crate) text_rows: bool,
+    /// How fetches read blob columns
+    pub(crate) blob_fetch: BlobFetch,
 }
 
 /// The remote part of native client configuration
@@ -158,6 +160,7 @@ impl DynLink {
             status: Default::default(),
             charset: self.0.clone(),
             text_rows: false,
+            blob_fetch: BlobFetch::Full,
         };
         result
     }
@@ -186,6 +189,7 @@ impl DynLoad {
             status: Default::default(),
             charset: self.charset.clone(),
             text_rows: false,
+            blob_fetch: BlobFetch::Full,
         };
 
         Ok(result)
@@ -631,6 +635,56 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
         StmtPlan::from_info(info, |b| self.charset.decode(b))
     }
 
+    fn set_blob_fetch(&mut self, mode: BlobFetch) -> Result<(), FbError> {
+        self.blob_fetch = mode;
+        Ok(())
+    }
+
+    fn blob_fetch(&self) -> BlobFetch {
+        self.blob_fetch
+    }
+
+    fn blob_open(
+        &mut self,
+        db_handle: &mut Self::DbHandle,
+        tr_handle: &mut Self::TrHandle,
+        id: u64,
+    ) -> Result<BlobReadHandle, FbError> {
+        crate::blob::open(&self.ibase, &mut self.status, db_handle, tr_handle, id)
+    }
+
+    fn blob_read(
+        &mut self,
+        handle: &mut BlobReadHandle,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        crate::blob::read(&self.ibase, &mut self.status, handle, max)
+    }
+
+    fn blob_close(&mut self, handle: BlobReadHandle) -> Result<(), FbError> {
+        crate::blob::close(&self.ibase, &mut self.status, handle)
+    }
+
+    fn blob_create(
+        &mut self,
+        db_handle: &mut Self::DbHandle,
+        tr_handle: &mut Self::TrHandle,
+    ) -> Result<BlobWriteHandle, FbError> {
+        crate::blob::create(&self.ibase, &mut self.status, db_handle, tr_handle)
+    }
+
+    fn blob_write(&mut self, handle: &BlobWriteHandle, data: &[u8]) -> Result<(), FbError> {
+        crate::blob::write(&self.ibase, &mut self.status, handle, data)
+    }
+
+    fn blob_finish(&mut self, handle: BlobWriteHandle) -> Result<u64, FbError> {
+        crate::blob::finish(&self.ibase, &mut self.status, handle)
+    }
+
+    fn blob_cancel(&mut self, handle: BlobWriteHandle) -> Result<(), FbError> {
+        crate::blob::cancel(&self.ibase, &mut self.status, handle)
+    }
+
     fn free_statement(
         &mut self,
         stmt_handle: &mut Self::StmtHandle,
@@ -767,7 +821,9 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
         let cols = stmt_handle
             .col_buffers
             .iter()
-            .map(|cb| cb.to_column(db_handle, tr_handle, &self.ibase, &self.charset))
+            .map(|cb| {
+                cb.to_column(db_handle, tr_handle, &self.ibase, &self.charset, self.blob_fetch)
+            })
             .collect::<Result<_, _>>()?;
 
         Ok(Some(cols))
@@ -814,7 +870,9 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
         let rcol = stmt_handle
             .col_buffers
             .iter()
-            .map(|cb| cb.to_column(db_handle, tr_handle, &self.ibase, &self.charset))
+            .map(|cb| {
+                cb.to_column(db_handle, tr_handle, &self.ibase, &self.charset, self.blob_fetch)
+            })
             .collect::<Result<_, _>>()?;
 
         Ok(rcol)

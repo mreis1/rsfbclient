@@ -4,7 +4,7 @@
 //! Representation of a fetched row
 //!
 
-use rsfbclient_core::{Charset, Column, FbError, SqlType};
+use rsfbclient_core::{BlobFetch, BlobRef, Charset, Column, FbError, SqlType};
 use std::{mem, result::Result, sync::Arc};
 
 use crate::{ibase, ibase::IBase, status::Status, varchar::Varchar};
@@ -207,6 +207,7 @@ impl ColumnBuffer {
         tr: &mut ibase::isc_tr_handle,
         ibase: &T,
         charset: &Charset,
+        blob_fetch: BlobFetch,
     ) -> Result<Column, FbError> {
         if *self.nullind != 0 {
             return Ok(Column::new(
@@ -226,6 +227,19 @@ impl ColumnBuffer {
             Float(f) => SqlType::Floating(**f),
 
             Timestamp(ts) => SqlType::Timestamp(rsfbclient_core::date_time::decode_timestamp(**ts)),
+
+            BlobText(b) | BlobBinary(b) if blob_fetch != BlobFetch::Full => {
+                let id = crate::blob::quad_to_id(**b);
+                let text = matches!(self.buffer, BlobText(_));
+                SqlType::BlobRef(match blob_fetch {
+                    BlobFetch::Preview { bytes } => {
+                        let (total_len, data, eof) =
+                            crate::blob::preview(ibase, db, tr, id, bytes)?;
+                        BlobRef::with_preview(id, text, Some(total_len), data, eof, charset)
+                    }
+                    _ => BlobRef::reference(id, text),
+                })
+            }
 
             BlobText(b) => SqlType::Text(blobtext_to_string(**b, db, tr, ibase, charset)?),
 

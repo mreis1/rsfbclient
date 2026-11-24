@@ -659,6 +659,19 @@ pub fn info_sql(stmt_handle: u32, requested_items: &[u8]) -> Bytes {
     req.freeze()
 }
 
+/// Blob information request (`op_info_blob`), e.g. its total length
+pub fn info_blob(blob_handle: u32, requested_items: &[u8]) -> Bytes {
+    let mut req = BytesMut::with_capacity(24 + requested_items.len());
+
+    req.put_u32(WireOp::InfoBlob as u32);
+    req.put_u32(blob_handle);
+    req.put_u32(0); // Incarnation of object
+    req.put_wire_bytes(requested_items);
+    req.put_u32(INFO_BUFFER_LENGTH);
+
+    req.freeze()
+}
+
 /// Close or drop statement request
 pub fn free_statement(stmt_handle: u32, op: FreeStmtOp) -> Bytes {
     let mut req = BytesMut::with_capacity(12);
@@ -965,6 +978,16 @@ pub fn close_blob(blob_handle: u32) -> Bytes {
     req.freeze()
 }
 
+/// Cancel blob request: drops a blob being created
+pub fn cancel_blob(blob_handle: u32) -> Bytes {
+    let mut req = BytesMut::with_capacity(8);
+
+    req.put_u32(WireOp::CancelBlob as u32);
+    req.put_u32(blob_handle);
+
+    req.freeze()
+}
+
 #[derive(Debug)]
 /// `WireOp::Response` response
 pub struct Response {
@@ -996,6 +1019,7 @@ pub fn parse_fetch_response(
     version: ProtocolVersion,
     charset: &Charset,
     inline: &[InlineBlob],
+    inline_raw: bool,
 ) -> Result<Option<Vec<ParsedColumn>>, FbError> {
     const END_OF_STREAM: u32 = 100;
 
@@ -1005,8 +1029,8 @@ pub fn parse_fetch_response(
         return Ok(None);
     }
 
-    Ok(Some(parse_sql_response(
-        resp, xsqlda, version, charset, inline,
+    Ok(Some(parse_sql_response_with(
+        resp, xsqlda, version, charset, inline, inline_raw,
     )?))
 }
 
@@ -1037,12 +1061,27 @@ pub fn parse_fetch_response_columns(
 /// `inline` holds the blobs the server inlined ahead of this row (protocol
 /// 19+); a blob column whose id is among them is decoded on the spot instead
 /// of being left for the open/get_segment/close round trips.
+#[cfg(test)]
 pub fn parse_sql_response(
     resp: &mut Bytes,
     xsqlda: &[XSqlVar],
     version: ProtocolVersion,
     charset: &Charset,
     inline: &[InlineBlob],
+) -> Result<Vec<ParsedColumn>, FbError> {
+    parse_sql_response_with(resp, xsqlda, version, charset, inline, false)
+}
+
+/// [`parse_sql_response`], where `inline_raw` keeps inlined blobs as
+/// [`ParsedColumn::Inline`] (id and raw bytes) instead of decoding them, for
+/// the lazy [`rsfbclient_core::BlobFetch`] modes.
+pub fn parse_sql_response_with(
+    resp: &mut Bytes,
+    xsqlda: &[XSqlVar],
+    version: ProtocolVersion,
+    charset: &Charset,
+    inline: &[InlineBlob],
+    inline_raw: bool,
 ) -> Result<Vec<ParsedColumn>, FbError> {
     let mut data = Vec::with_capacity(xsqlda.len());
     decode_row(
@@ -1052,6 +1091,7 @@ pub fn parse_sql_response(
         &mut ParsedColumnSink {
             charset,
             inline,
+            inline_raw,
             out: &mut data,
         },
     )?;
@@ -1152,6 +1192,8 @@ struct ParsedColumnSink<'a> {
     charset: &'a Charset,
     /// Blobs inlined by the server for this row (protocol 19+)
     inline: &'a [InlineBlob],
+    /// Keep inlined blobs raw ([`ParsedColumn::Inline`]) instead of decoding
+    inline_raw: bool,
     out: &'a mut Vec<ParsedColumn>,
 }
 
@@ -1216,6 +1258,15 @@ impl RowSink for ParsedColumnSink<'_> {
 
         // Inlined by the server: complete right here, zero extra round trips.
         if let Some(inlined) = self.inline.iter().find(|b| b.id == id.0) {
+            if self.inline_raw {
+                self.out.push(ParsedColumn::Inline {
+                    binary,
+                    id,
+                    data: inlined.data.clone(),
+                    col_name: var.alias_name.clone(),
+                });
+                return Ok(());
+            }
             let value = if binary {
                 SqlType::Binary(inlined.data.to_vec())
             } else {
@@ -1507,6 +1558,17 @@ pub enum ParsedColumn {
         binary: bool,
         /// Blob id
         id: BlobId,
+        /// Column name
+        col_name: Arc<str>,
+    },
+    /// A blob the server inlined, kept raw (lazy fetch modes only)
+    Inline {
+        /// True if blob type 0
+        binary: bool,
+        /// Blob id
+        id: BlobId,
+        /// Blob content, segment framing removed
+        data: Bytes,
         /// Column name
         col_name: Arc<str>,
     },
@@ -1886,7 +1948,9 @@ mod tests {
                 SqlType::Int128(actual) => assert_eq!(*actual, expected),
                 actual => panic!("expected INT128, got {actual:?}"),
             },
-            ParsedColumn::Blob { .. } => panic!("expected INT128, got blob"),
+            ParsedColumn::Blob { .. } | ParsedColumn::Inline { .. } => {
+                panic!("expected INT128, got blob")
+            }
         }
     }
 
@@ -2205,6 +2269,67 @@ mod tests {
         match pc {
             ParsedColumn::Complete(c) => format!("complete {:?}", c.value),
             ParsedColumn::Blob { id, .. } => format!("pending blob {:#x}", id.0),
+            ParsedColumn::Inline { id, .. } => format!("raw inline blob {:#x}", id.0),
         }
+    }
+
+    #[test]
+    fn info_blob_and_cancel_blob_requests() {
+        let req = info_blob(7, &rsfbclient_core::blob::BLOB_INFO_TOTAL_LENGTH);
+        let mut expected = BytesMut::new();
+        expected.put_u32(43); // op_info_blob
+        expected.put_u32(7); // blob handle
+        expected.put_u32(0); // incarnation
+        expected.put_u32(2); // items length
+        expected.put_slice(&[ibase::isc_info_blob_total_length as u8, ibase::isc_info_end as u8, 0, 0]);
+        expected.put_u32(INFO_BUFFER_LENGTH);
+        assert_eq!(&req[..], &expected[..]);
+
+        let req = cancel_blob(9);
+        assert_eq!(&req[..], &[0, 0, 0, 38, 0, 0, 0, 9]);
+    }
+
+    /// Lazy fetch modes keep an inlined blob raw, with its id, so the
+    /// client can build a `BlobRef`.
+    #[test]
+    fn inline_raw_keeps_the_inlined_blob_with_its_id() {
+        let xsqlda = [blob_var("SRC", 1), blob_var("BIG", 0)];
+
+        let mut row = BytesMut::new();
+        row.put_u32(1);
+        row.put_slice(&[0, 0, 0, 0]);
+        row.put_u64(0xA1);
+        row.put_u64(0xD4);
+
+        let inline = [InlineBlob {
+            id: 0xA1,
+            data: Bytes::from_static(b"abc"),
+        }];
+
+        let cols = parse_sql_response_with(
+            &mut row.freeze(),
+            &xsqlda,
+            ProtocolVersion::V19,
+            &UTF_8,
+            &inline,
+            true,
+        )
+        .unwrap();
+
+        match &cols[0] {
+            ParsedColumn::Inline {
+                binary,
+                id,
+                data,
+                col_name,
+            } => {
+                assert!(!binary);
+                assert_eq!(id.0, 0xA1);
+                assert_eq!(&data[..], b"abc");
+                assert_eq!(&**col_name, "SRC");
+            }
+            other => panic!("SRC should stay raw: {}", describe(other)),
+        }
+        assert!(matches!(&cols[1], ParsedColumn::Blob { id, binary: true, .. } if id.0 == 0xD4));
     }
 }

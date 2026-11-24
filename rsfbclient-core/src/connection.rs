@@ -171,6 +171,79 @@ pub trait FirebirdClientSqlOps {
     /// [`StmtPlan`]): the legacy one-line `PLAN` and, on Firebird 3+, the
     /// explained tree. One info round trip; the statement is not executed.
     fn statement_plan(&mut self, stmt_handle: &mut Self::StmtHandle) -> Result<StmtPlan, FbError>;
+
+    /// How the next fetches read BLOB cells (see [`BlobFetch`]). Stays until
+    /// changed; `Full` is the default. Clients that only know `Full` refuse
+    /// the other modes.
+    fn set_blob_fetch(&mut self, mode: BlobFetch) -> Result<(), FbError> {
+        match mode {
+            BlobFetch::Full => Ok(()),
+            _ => Err(err_blob_unsupported()),
+        }
+    }
+
+    /// The current [`BlobFetch`] mode.
+    fn blob_fetch(&self) -> BlobFetch {
+        BlobFetch::Full
+    }
+
+    /// Open the BLOB `id` for reading in the transaction `tr_handle`, and
+    /// ask its total length.
+    fn blob_open(
+        &mut self,
+        _db_handle: &mut Self::DbHandle,
+        _tr_handle: &mut Self::TrHandle,
+        _id: u64,
+    ) -> Result<BlobReadHandle, FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Read up to `max` bytes of an open BLOB, from where the last read
+    /// stopped. Returns the bytes and whether the end was reached (then
+    /// every further read returns `(vec![], true)` without asking the
+    /// server). May return fewer than `max` bytes before the end.
+    fn blob_read(
+        &mut self,
+        _handle: &mut BlobReadHandle,
+        _max: usize,
+    ) -> Result<(Vec<u8>, bool), FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Close a BLOB opened with [`Self::blob_open`].
+    fn blob_close(&mut self, _handle: BlobReadHandle) -> Result<(), FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Create a BLOB in the transaction `tr_handle`, for writing.
+    fn blob_create(
+        &mut self,
+        _db_handle: &mut Self::DbHandle,
+        _tr_handle: &mut Self::TrHandle,
+    ) -> Result<BlobWriteHandle, FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Append `data` to a BLOB being created, in segments of at most
+    /// [`crate::blob::MAX_BLOB_SEGMENT`] bytes.
+    fn blob_write(&mut self, _handle: &BlobWriteHandle, _data: &[u8]) -> Result<(), FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Close a BLOB being created, keeping it: returns its id, to bind as a
+    /// [`BlobRef`] parameter in the same transaction.
+    fn blob_finish(&mut self, _handle: BlobWriteHandle) -> Result<u64, FbError> {
+        Err(err_blob_unsupported())
+    }
+
+    /// Drop a BLOB being created.
+    fn blob_cancel(&mut self, _handle: BlobWriteHandle) -> Result<(), FbError> {
+        Err(err_blob_unsupported())
+    }
+}
+
+fn err_blob_unsupported() -> FbError {
+    "this client does not support lazy BLOBs or BLOB streaming".into()
 }
 
 /// What the server knows about one output column of a prepared statement:

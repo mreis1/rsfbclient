@@ -1,6 +1,7 @@
 //! Types, traits and constants to abstract over the different
 //! implementations of the firebird client
 
+pub mod blob;
 pub mod charset;
 mod connection;
 pub mod date_time;
@@ -13,6 +14,7 @@ mod plan;
 mod row;
 mod transaction;
 
+pub use blob::{BlobFetch, BlobReadHandle, BlobRef, BlobWriteHandle};
 pub use charset::Charset;
 pub use connection::*;
 pub use error::FbError;
@@ -39,6 +41,12 @@ pub enum SqlType {
 
     /// Only works in fb >= 3.0
     Boolean(bool),
+
+    /// A BLOB cell fetched without (all of) its content, see [`BlobFetch`].
+    /// As a parameter, binds its `id` as the BLOB: the BLOB is not
+    /// re-uploaded (this is how a BLOB written with `blob_create` /
+    /// `blob_write` / `blob_finish` is attached to a statement).
+    BlobRef(BlobRef),
 
     Null,
 }

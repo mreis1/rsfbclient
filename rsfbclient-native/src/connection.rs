@@ -423,14 +423,14 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
         dialect: Dialect,
         sql: &str,
     ) -> Result<(), FbError> {
-        let sql = self.charset.encode(sql)?;
+        let (sql_len, sql) = sql_arg(self.charset.encode(sql)?);
 
         unsafe {
             if self.ibase.isc_dsql_execute_immediate()(
                 &mut self.status[0],
                 db_handle,
                 tr_handle,
-                sql.len() as u16,
+                sql_len,
                 sql.as_ptr() as *const _,
                 dialect as u16,
                 ptr::null(),
@@ -449,7 +449,7 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
         dialect: Dialect,
         sql: &str,
     ) -> Result<(StmtType, Self::StmtHandle), FbError> {
-        let sql = self.charset.encode(sql)?;
+        let (sql_len, sql) = sql_arg(self.charset.encode(sql)?);
 
         let mut handle = 0;
 
@@ -468,7 +468,7 @@ impl<T: LinkageMarker> FirebirdClientSqlOps for NativeFbClient<T> {
                 &mut self.status[0],
                 tr_handle,
                 &mut handle,
-                sql.len() as u16,
+                sql_len,
                 sql.as_ptr() as *const _,
                 dialect as u16,
                 &mut *xsqlda,
@@ -1045,5 +1045,39 @@ pub(crate) fn transaction_buffer(confs: TransactionConfiguration) -> Vec<u8> {
 impl StmtHandleData {
     pub(crate) fn has_output(&self) -> bool {
         self.xsqlda.sqld > 0
+    }
+}
+
+/// The statement text and the length the legacy API takes for it. That
+/// length is an `unsigned short`: past 65,535 bytes `as u16` wrapped it, and
+/// Firebird got only the remainder (a 141 KB package body arrived as its first
+/// 10 KB, "Unexpected end of command"). A length of 0 tells Firebird the text
+/// ends at its NUL instead, which has no such limit (Firebird 3+ takes up to
+/// 10 MB), so a long statement is sent that way.
+fn sql_arg(sql: std::borrow::Cow<'_, [u8]>) -> (u16, std::borrow::Cow<'_, [u8]>) {
+    match u16::try_from(sql.len()) {
+        Ok(n) => (n, sql),
+        Err(_) => {
+            let mut v = sql.into_owned();
+            v.push(0);
+            (0, std::borrow::Cow::Owned(v))
+        }
+    }
+}
+
+#[cfg(test)]
+mod sql_arg_tests {
+    use super::sql_arg;
+    use std::borrow::Cow;
+
+    #[test]
+    fn a_long_statement_goes_nul_terminated_instead_of_wrapping() {
+        let short = vec![b'x'; 10];
+        assert_eq!(sql_arg(Cow::Borrowed(&short[..])), (10, Cow::Borrowed(&short[..])));
+        let long = vec![b'x'; 141_282];
+        let (n, s) = sql_arg(Cow::Owned(long));
+        assert_eq!(n, 0);
+        assert_eq!(s.len(), 141_283);
+        assert_eq!(s.last(), Some(&0));
     }
 }

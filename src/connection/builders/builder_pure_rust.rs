@@ -106,6 +106,14 @@ impl PureRustConnectionBuilder {
         self
     }
 
+    /// How long opening the socket may take before the server counts as
+    /// unreachable. Default: 15 s. A reconnect after the machine slept, or
+    /// while a VPN is still coming up, is better told quickly to try again.
+    pub fn connect_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
+        self.0.attachment_conf.connect_timeout = Some(timeout);
+        self
+    }
+
     /// Disabled the database triggers
     pub fn no_db_triggers(&mut self) -> &mut Self {
         self.0.no_db_triggers = true;

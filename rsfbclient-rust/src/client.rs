@@ -127,6 +127,10 @@ pub struct RustFbClientAttachmentConfig {
     pub user: String,
     pub pass: String,
     pub role_name: Option<String>,
+    /// How long opening the socket may take; `None` keeps the default of
+    /// 15 s. A short limit suits a reconnect, where an unreachable server
+    /// (a VPN still coming up after sleep) should be reported quickly.
+    pub connect_timeout: Option<Duration>,
 }
 
 /// A Connection to a firebird server
@@ -232,13 +236,14 @@ impl FirebirdClientDbOps for RustFbClient {
         // Take the existing connection, or connects
         let mut conn = match self.conn.take() {
             Some(conn) => conn,
-            None => FirebirdWireConnection::connect(
+            None => FirebirdWireConnection::connect_within(
                 host,
                 port,
                 db_name,
                 user,
                 pass,
                 self.charset.clone(),
+                config.connect_timeout.unwrap_or(CONNECT_TIMEOUT),
             )?,
         };
 
@@ -307,13 +312,14 @@ impl FirebirdClientDbOps for RustFbClient {
         // Take the existing connection, or connects
         let mut conn = match self.conn.take() {
             Some(conn) => conn,
-            None => FirebirdWireConnection::connect(
+            None => FirebirdWireConnection::connect_within(
                 host,
                 port,
                 db_name,
                 user,
                 pass,
                 self.charset.clone(),
+                config.connect_timeout.unwrap_or(CONNECT_TIMEOUT),
             )?,
         };
 
@@ -587,6 +593,22 @@ impl FirebirdWireConnection {
         Self::connect_for(host, port, WireOp::Attach, db_name, user, pass, charset)
     }
 
+    /// [`FirebirdWireConnection::connect`], with opening the socket bounded
+    /// by `connect_timeout` (per resolved address) instead of the default
+    /// 15 s.
+    pub fn connect_within(
+        host: &str,
+        port: u16,
+        db_name: &str,
+        user: &str,
+        pass: &str,
+        charset: Charset,
+        connect_timeout: Duration,
+    ) -> Result<Self, FbError> {
+        let socket = connect_tcp(host, port, connect_timeout)?;
+        Self::handshake(socket, WireOp::Attach, db_name, user, pass, charset)
+    }
+
     /// Start a connection to the firebird server for `operation`
     /// (`op_attach` / `op_create` on a database, `op_service_attach` on the
     /// service manager), running the protocol negotiation and the
@@ -601,7 +623,19 @@ impl FirebirdWireConnection {
         pass: &str,
         charset: Charset,
     ) -> Result<Self, FbError> {
-        let socket = connect_tcp(host, port)?;
+        let socket = connect_tcp(host, port, CONNECT_TIMEOUT)?;
+        Self::handshake(socket, operation, db_name, user, pass, charset)
+    }
+
+    /// Protocol negotiation and authentication over a freshly opened socket.
+    fn handshake(
+        socket: TcpStream,
+        operation: WireOp,
+        db_name: &str,
+        user: &str,
+        pass: &str,
+        charset: Charset,
+    ) -> Result<Self, FbError> {
         // The wire protocol is request/response with small writes, so Nagle has
         // nothing to coalesce and every statement waits out a delayed ACK
         // (~40ms). Measured against Firebird 2.5: SELECT 1 FROM RDB$DATABASE
@@ -1344,6 +1378,9 @@ impl FirebirdWireConnection {
         // Execute
         let params = blr::params_to_blr(self, tr_handle, params)?;
 
+        // The affected-rows request rides in the same write as the execute:
+        // the server answers both in order, so the count costs no round trip
+        // of its own (on a 60 ms link, every statement was 60 ms slower).
         self.socket.write_all(&execute(
             tr_handle.0,
             stmt_handle.handle.0,
@@ -1352,20 +1389,25 @@ impl FirebirdWireConnection {
             self.version,
             self.inline_blob_size,
         ))?;
-        self.socket.flush()?;
-
-        self.read_response()?;
-
-        // Get affected rows
         self.socket.write_all(&info_sql(
             stmt_handle.handle.0,
             &[ibase::isc_info_sql_records as u8], // Request affected rows,
         ))?;
         self.socket.flush()?;
 
-        let mut data = self.read_response()?.data;
+        // Both responses are read before either result is used, so a failed
+        // execute leaves the stream in sync: its error comes first, and the
+        // info answer (an error too, or a count of nothing) is consumed.
+        // A transport failure (no server answer at all) is returned at once:
+        // waiting for the second answer would only wait out the socket again.
+        let executed = self.read_response();
+        if let Err(e @ (FbError::Io(_) | FbError::Other(_))) = executed {
+            return Err(e);
+        }
+        let counted = self.read_response();
+        executed?;
 
-        parse_info_sql_affected_rows(&mut data)
+        parse_info_sql_affected_rows(&mut counted?.data)
     }
 
     /// Execute the prepared statement with parameters, returning data
@@ -2700,11 +2742,12 @@ impl FbStream {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Open the socket to `host:port`, trying each address it resolves to, each
-/// bounded by [`CONNECT_TIMEOUT`], with keep alive tuned (see [`keep_alive`]).
-fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, FbError> {
+/// bounded by `timeout` ([`CONNECT_TIMEOUT`] unless the caller chose one),
+/// with keep alive tuned (see [`keep_alive`]).
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, FbError> {
     let mut last = None;
     for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(socket) => {
                 keep_alive(&socket);
                 return Ok(socket);
@@ -3712,6 +3755,98 @@ mod pipeline_tests {
         let s = stats.lock().unwrap();
         assert_eq!((s.creates, s.puts), (0, 0));
     }
+
+    /// The `isc_info_sql_records` answer: `updated` rows, nothing else.
+    fn records_info(updated: u32) -> Vec<u8> {
+        let mut counts = vec![ibase::isc_info_req_update_count as u8, 4, 0];
+        counts.extend_from_slice(&updated.to_le_bytes());
+        counts.push(ibase::isc_info_end as u8);
+        let mut info = vec![ibase::isc_info_sql_records as u8];
+        info.extend_from_slice(&(counts.len() as u16).to_le_bytes());
+        info.extend_from_slice(&counts);
+        info.push(ibase::isc_info_end as u8);
+        info
+    }
+
+    /// A peer that answers an `op_execute` only once the `op_info_sql` that
+    /// asks for its count has arrived too: a client that waited for the
+    /// execute's answer before asking would stall here. `answers` gives, per
+    /// execute, the execute answer and the info answer; a commit ends it.
+    fn pipelined_peer(answers: Vec<(Vec<u8>, Vec<u8>)>) -> FirebirdWireConnection {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut rd = BufReader::new(stream.try_clone().unwrap());
+            let mut wr = stream;
+            for (executed, counted) in answers {
+                assert_eq!(read_u32(&mut rd), WireOp::Execute as u32);
+                let _stmt = read_u32(&mut rd);
+                let _tr = read_u32(&mut rd);
+                // No parameters: a blr message of no items, whose null
+                // bitmap (protocol 13+) is zero bytes long.
+                let _blr = read_cstring(&mut rd);
+                let _msg = read_u32(&mut rd);
+                let _messages = read_u32(&mut rd);
+
+                assert_eq!(read_u32(&mut rd), WireOp::InfoSql as u32);
+                let _stmt = read_u32(&mut rd);
+                let _incarnation = read_u32(&mut rd);
+                assert_eq!(
+                    read_cstring(&mut rd),
+                    vec![ibase::isc_info_sql_records as u8]
+                );
+                let _buffer_length = read_u32(&mut rd);
+
+                wr.write_all(&executed).unwrap();
+                wr.write_all(&counted).unwrap();
+            }
+            assert_eq!(read_u32(&mut rd), WireOp::Commit as u32);
+            let _tr = read_u32(&mut rd);
+            wr.write_all(&op_response(0, &[])).unwrap();
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        // A client that does not pipeline fails here instead of hanging.
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        FirebirdWireConnection::test_over_socket(socket, ProtocolVersion::V13)
+    }
+
+    /// The affected-rows request goes out with the execute, in one write, so
+    /// a statement costs one round trip; the count is still returned.
+    #[test]
+    fn execute_asks_for_the_count_in_the_same_round_trip() {
+        let mut conn = pipelined_peer(vec![
+            (op_response(0, &[]), op_response(0, &records_info(3))),
+            (op_response(0, &[]), op_response(0, &records_info(0))),
+        ]);
+        let mut st = stmt(&[]);
+        let mut tr = TrHandle(1);
+
+        assert_eq!(conn.execute(&mut tr, &mut st, &[]).unwrap(), 3);
+        // A SELECT: nothing inserted, updated or deleted.
+        assert_eq!(conn.execute(&mut tr, &mut st, &[]).unwrap(), 0);
+        conn.transaction_operation(&mut tr, TrOp::Commit).unwrap();
+    }
+
+    /// A failed execute reports its own error, and the info answer behind it
+    /// is consumed, so the next operation reads its own response.
+    #[test]
+    fn a_failed_execute_leaves_the_stream_in_sync() {
+        let mut conn = pipelined_peer(vec![
+            // lock conflict on the execute; the info then has nothing to count
+            (op_error(335544345), op_error(335544345)),
+            (op_response(0, &[]), op_response(0, &records_info(1))),
+        ]);
+        let mut st = stmt(&[]);
+        let mut tr = TrHandle(1);
+
+        let err = conn.execute(&mut tr, &mut st, &[]).unwrap_err();
+        assert!(matches!(err, FbError::Sql { .. }), "{err}");
+        assert_eq!(conn.execute(&mut tr, &mut st, &[]).unwrap(), 1);
+        conn.transaction_operation(&mut tr, TrOp::Commit).unwrap();
+    }
 }
 
 #[test]
@@ -3798,7 +3933,7 @@ mod io_timeout_tests {
     #[test]
     fn a_bounded_read_on_a_silent_server_fails_in_time() {
         let (addr, _hold) = silent_server();
-        let socket = connect_tcp(&addr.ip().to_string(), addr.port()).unwrap();
+        let socket = connect_tcp(&addr.ip().to_string(), addr.port(), CONNECT_TIMEOUT).unwrap();
         let mut cli = RustFbClient {
             conn: Some(FirebirdWireConnection::test_over_socket(
                 socket,
@@ -3834,6 +3969,28 @@ mod io_timeout_tests {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        assert!(connect_tcp("127.0.0.1", port).is_err());
+        assert!(connect_tcp("127.0.0.1", port, CONNECT_TIMEOUT).is_err());
+    }
+
+    /// An address nobody answers (TEST-NET-1, RFC 5737: the SYN is dropped
+    /// or refused by the network, never accepted) gives up after the chosen
+    /// limit rather than the default 15 s.
+    #[test]
+    fn a_chosen_connect_limit_bounds_an_unanswered_connect() {
+        let started = std::time::Instant::now();
+        let result = connect_tcp("192.0.2.1", 3050, Duration::from_millis(300));
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_attachment_config_carries_the_connect_limit() {
+        let config = RustFbClientAttachmentConfig::default();
+        assert_eq!(config.connect_timeout, None, "None keeps the 15 s default");
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(15));
     }
 }
